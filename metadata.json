@@ -1,0 +1,6 @@
+{
+  "name": "NEXUS CONTROL AI",
+  "description": "Web-based PC control center with desktop app launcher, remote mouse and keyboard, live screen streaming, file manager, automation scheduler, and AI command console.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

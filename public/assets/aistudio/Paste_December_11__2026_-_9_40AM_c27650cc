@@ -1,0 +1,1166 @@
+import asyncio
+import base64
+import io
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, Optional
+
+import mss
+import psutil
+import pyautogui
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from PIL import Image
+from pydantic import BaseModel
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+pyautogui.FAILSAFE = True
+
+# Admin paroli aniq "asadullo"
+ADMIN_PASSWORD = os.getenv("NEXUS_ADMIN_PASSWORD", "asadullo")
+ACTIVE_ADMIN_TOKENS = set()
+
+# --- BAZA (SQLite) ---
+engine = create_engine("sqlite:///./nexus_enterprise_v4.db", connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String, index=True)
+    user_name = Column(String)
+    device_mode = Column(String)
+    ip_address = Column(String, default="")
+    current_page = Column(String, default="Boshqaruv & AI")
+    last_activity = Column(String, default="Saytga ulandi")
+    started_at = Column(DateTime, default=datetime.utcnow)
+    ended_at = Column(DateTime, nullable=True)
+    status = Column(String, default="ONLINE")
+    exit_reason = Column(String, default="")
+
+
+class LiveEvent(Base):
+    __tablename__ = "live_events"
+    id = Column(Integer, primary_key=True, index=True)
+    timestamp = Column(DateTime, default=datetime.utcnow)
+    session_id = Column(String)
+    user_name = Column(String)
+    device_mode = Column(String)
+    event_type = Column(String)
+    detail = Column(Text)
+
+
+class AutomationRule(Base):
+    __tablename__ = "automation_rules"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String)
+    run_time = Column(String)
+    command_text = Column(String)
+    is_active = Column(Boolean, default=True)
+    last_run_date = Column(String, default="")
+
+
+Base.metadata.create_all(bind=engine)
+
+
+class LiveHub:
+    def __init__(self):
+        self.ws_map: Dict[str, WebSocket] = {}
+        self.roles: Dict[str, str] = {}
+        self.online_users: Dict[str, dict] = {}
+        self.screen_streaming: bool = False
+
+    async def connect(self, sid: str, role: str, user_name: str, device_mode: str, ip: str, ws: WebSocket):
+        await ws.accept()
+        self.ws_map[sid] = ws
+        self.roles[sid] = role
+        if role == "client":
+            self.online_users[sid] = {
+                "session_id": sid,
+                "user_name": user_name,
+                "device_mode": device_mode,
+                "ip_address": ip,
+                "current_page": "Boshqaruv & AI",
+                "last_activity": "Onlayn (Ulandi)",
+                "started_at": datetime.utcnow().isoformat(),
+            }
+
+    def update_user(self, sid: str, page: Optional[str] = None, activity: Optional[str] = None, name: Optional[str] = None):
+        if sid in self.online_users:
+            if name:
+                self.online_users[sid]["user_name"] = name
+            if page:
+                self.online_users[sid]["current_page"] = page
+            if activity:
+                self.online_users[sid]["last_activity"] = activity
+
+    def remove(self, sid: str):
+        self.ws_map.pop(sid, None)
+        self.roles.pop(sid, None)
+        return self.online_users.pop(sid, None)
+
+    async def notify_admins(self, payload: dict):
+        for sid, ws in list(self.ws_map.items()):
+            if self.roles.get(sid) == "admin":
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    pass
+
+    async def broadcast_clients(self, payload: dict):
+        for sid, ws in list(self.ws_map.items()):
+            if self.roles.get(sid) == "client":
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    pass
+
+
+hub = LiveHub()
+
+
+def get_system_stats() -> dict:
+    bat = psutil.sensors_battery()
+    disk_path = "C:\\" if platform.system() == "Windows" else "/"
+    return {
+        "cpu": round(psutil.cpu_percent(interval=0.2), 1),
+        "ram": round(psutil.virtual_memory().percent, 1),
+        "disk": round(psutil.disk_usage(disk_path).percent, 1),
+        "bat": round(bat.percent) if bat else 100,
+    }
+
+
+def record_event(sid: str, user_name: str, device_mode: str, event_type: str, detail: str):
+    db = SessionLocal()
+    try:
+        db.add(
+            LiveEvent(
+                session_id=sid,
+                user_name=user_name,
+                device_mode=device_mode,
+                event_type=event_type,
+                detail=detail,
+            )
+        )
+        rec = (
+            db.query(UserSession)
+            .filter(UserSession.session_id == sid, UserSession.status == "ONLINE")
+            .order_by(UserSession.id.desc())
+            .first()
+        )
+        if rec:
+            rec.user_name = user_name
+            rec.last_activity = detail
+        db.commit()
+    finally:
+        db.close()
+
+
+def mark_session_left(sid: str, reason: str = "saytdan_chiqdi"):
+    db = SessionLocal()
+    try:
+        rec = (
+            db.query(UserSession)
+            .filter(UserSession.session_id == sid, UserSession.status == "ONLINE")
+            .order_by(UserSession.id.desc())
+            .first()
+        )
+        if rec:
+            rec.ended_at = datetime.utcnow()
+            rec.status = "LEFT"
+            rec.exit_reason = reason
+            db.commit()
+    finally:
+        db.close()
+
+
+def capture_screen_b64(quality: int = 55, scale: float = 0.6) -> str:
+    with mss.mss() as sct:
+        shot = sct.grab(sct.monitors[1])
+        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def read_clipboard() -> str:
+    try:
+        import tkinter as tk
+        r = tk.Tk()
+        r.withdraw()
+        data = r.clipboard_get()
+        r.destroy()
+        return data
+    except Exception:
+        return "(Bufer bo'sh yoki matn emas)"
+
+
+def run_pc_action(intent: str, params: dict) -> dict:
+    try:
+        if intent == "open_app":
+            app_name = params.get("app", "").lower()
+            urls = {
+                "chrome": "https://www.google.com",
+                "youtube": "https://www.youtube.com",
+                "telegram": "https://web.telegram.org",
+                "github": "https://github.com",
+            }
+            if app_name in urls:
+                webbrowser.open(urls[app_name])
+                return {"ok": True, "msg": f"{app_name.capitalize()} ochildi."}
+            bins = {
+                "notepad": "notepad.exe",
+                "calc": "calc.exe",
+                "explorer": "explorer.exe",
+                "cmd": "cmd.exe",
+                "taskmgr": "taskmgr.exe",
+                "vscode": "code",
+            }
+            if app_name in bins:
+                subprocess.Popen(bins[app_name], shell=(app_name == "vscode"))
+                return {"ok": True, "msg": f"{app_name.upper()} ishga tushirildi."}
+            return {"ok": False, "msg": "Ruxsat etilmagan dastur."}
+
+        if intent == "media_control":
+            act = params.get("action", "")
+            mapping = {
+                "vol_up": ("volumeup", "Ovoz ko'tarildi"),
+                "vol_down": ("volumedown", "Ovoz pasaytirildi"),
+                "mute": ("volumemute", "Ovoz o'chirildi / yoqildi"),
+                "play_pause": ("playpause", "Media ijro / pauza"),
+                "next_track": ("nexttrack", "Keyingi qo'shiqqa o'tildi"),
+            }
+            if act in mapping:
+                key, msg = mapping[act]
+                for _ in range(3 if "vol_" in act else 1):
+                    pyautogui.press(key)
+                return {"ok": True, "msg": msg}
+
+        if intent == "window_control":
+            act = params.get("action", "")
+            if act == "minimize_all":
+                pyautogui.hotkey("win", "d")
+                return {"ok": True, "msg": "Barcha oynalar yig'ildi."}
+            if act == "screenshot_save":
+                fname = f"nexus_shot_{datetime.now().strftime('%H%M%S')}.png"
+                path = Path.home() / "Desktop" / fname
+                pyautogui.screenshot(str(path))
+                return {"ok": True, "msg": f"Skrinshot ish stoliga saqlandi: {fname}"}
+            if act == "lock_pc":
+                if platform.system() == "Windows":
+                    subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"])
+                    return {"ok": True, "msg": "Kompyuter ekrani qulflandi."}
+
+        if intent == "network_info":
+            host = socket.gethostname()
+            ip = socket.gethostbyname(host)
+            try:
+                socket.create_connection(("8.8.8.8", 53), timeout=2)
+                online = "Internet ulangan"
+            except Exception:
+                online = "Internet uzilgan"
+            return {"ok": True, "msg": f"{host} | IP: {ip} | {online}"}
+
+        if intent == "top_processes":
+            items = []
+            for p in psutil.process_iter(["name", "memory_percent"]):
+                try:
+                    items.append((p.info["memory_percent"] or 0.0, p.info["name"]))
+                except Exception:
+                    pass
+            items.sort(reverse=True)
+            top5 = [f"{n} ({m:.1f}%)" for m, n in items[:5]]
+            return {"ok": True, "msg": "Top RAM: " + ", ".join(top5)}
+
+        if intent == "clipboard_read":
+            return {"ok": True, "msg": "Bufer: " + read_clipboard()[:200]}
+
+        if intent == "work_mode":
+            webbrowser.open("https://github.com")
+            subprocess.Popen("code", shell=True)
+            return {"ok": True, "msg": "Ish rejimi yoqildi."}
+
+        return {"ok": False, "msg": "Noma'lum buyruq."}
+    except Exception as e:
+        return {"ok": False, "msg": f"Xato: {e}"}
+
+
+def parse_command(text: str) -> dict:
+    low = text.strip().lower()
+    if "ovozni ko'tar" in low or "ovoz +" in low:
+        return {"intent": "media_control", "params": {"action": "vol_up"}, "reply": "Ovoz ko'tarilmoqda."}
+    if "ovozni pasaytir" in low or "ovoz -" in low:
+        return {"intent": "media_control", "params": {"action": "vol_down"}, "reply": "Ovoz pasaytirilmoqda."}
+    if "ovozni o'chir" in low or "mute" in low:
+        return {"intent": "media_control", "params": {"action": "mute"}, "reply": "Ovoz o'zgartirildi."}
+    if "keyingi" in low:
+        return {"intent": "media_control", "params": {"action": "next_track"}, "reply": "Keyingi trek."}
+    if "pauza" in low or "play" in low:
+        return {"intent": "media_control", "params": {"action": "play_pause"}, "reply": "Media ijro/pauza."}
+    if "oynalarni yig'" in low or "ish stoli" in low:
+        return {"intent": "window_control", "params": {"action": "minimize_all"}, "reply": "Oynalar yig'ilmoqda."}
+    if "skrinshot" in low:
+        return {"intent": "window_control", "params": {"action": "screenshot_save"}, "reply": "Skrinshot olinmoqda."}
+    if "qulfla" in low:
+        return {"intent": "window_control", "params": {"action": "lock_pc"}, "reply": "Ekran qulflanmoqda."}
+    if "ip" in low or "tarmoq" in low:
+        return {"intent": "network_info", "params": {}, "reply": "Tarmoq tekshirilmoqda..."}
+    if "ram" in low or "jarayon" in low:
+        return {"intent": "top_processes", "params": {}, "reply": "RAM jarayonlari tekshirilmoqda..."}
+    if "bufer" in low:
+        return {"intent": "clipboard_read", "params": {}, "reply": "Bufer o'qilmoqda..."}
+    if "ish rejimi" in low:
+        return {"intent": "work_mode", "params": {}, "reply": "Ish rejimi yoqilmoqda..."}
+    if "youtube" in low:
+        return {"intent": "open_app", "params": {"app": "youtube"}, "reply": "YouTube ochilmoqda."}
+    if "telegram" in low:
+        return {"intent": "open_app", "params": {"app": "telegram"}, "reply": "Telegram ochilmoqda."}
+    if "chrome" in low:
+        return {"intent": "open_app", "params": {"app": "chrome"}, "reply": "Chrome ochilmoqda."}
+    return {"intent": "chat", "params": {}, "reply": f"Qabul qilindi: '{text}'."}
+
+
+app = FastAPI(title="NEXUS CONTROL AI")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+class AdminLoginBody(BaseModel):
+    password: str
+
+
+class CommandBody(BaseModel):
+    session_id: str = "web-anon"
+    user_name: str = "Foydalanuvchi"
+    device_mode: str = "desktop_web"
+    command: str
+
+
+class FolderBody(BaseModel):
+    session_id: str = "web-anon"
+    user_name: str = "Foydalanuvchi"
+    device_mode: str = "desktop_web"
+    parent_path: str
+    folder_name: str
+
+
+class DeleteBody(BaseModel):
+    session_id: str = "web-anon"
+    user_name: str = "Foydalanuvchi"
+    device_mode: str = "desktop_web"
+    target_path: str
+
+
+class AutoRuleBody(BaseModel):
+    session_id: str = "web-anon"
+    user_name: str = "Foydalanuvchi"
+    name: str
+    run_time: str
+    command_text: str
+
+
+def verify_admin(x_admin_token: str = Header(default="")):
+    if x_admin_token not in ACTIVE_ADMIN_TOKENS:
+        raise HTTPException(status_code=401, detail="Admin paroli noto'g'ri yoki kiritilmagan.")
+
+
+# Asosiy foydalanuvchi sahifasi (Admin menyu yashirilgan)
+USER_HTML = """<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEXUS CONTROL AI</title>
+  <style>
+    :root { --bg:#070A10; --panel:#0F172A; --card:#131C31; --bdr:rgba(255,255,255,.09); --acc:#6366F1; --blu:#38BDF8; --ok:#10B981; --err:#EF4444; --txt:#F8FAFC; --mut:#94A3B8; }
+    * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,sans-serif; }
+    body { background:var(--bg); color:var(--txt); display:flex; min-height:100vh; }
+    aside { width:245px; background:var(--panel); border-right:1px solid var(--bdr); padding:18px 14px; display:flex; flex-direction:column; gap:6px; }
+    .brand { padding-bottom:14px; border-bottom:1px solid var(--bdr); margin-bottom:8px; cursor:pointer; user-select:none; }
+    .brand b { font-size:16px; }
+    .brand span { display:block; font-size:11px; color:var(--blu); margin-top:2px; }
+    .nav { background:none; border:1px solid transparent; color:var(--mut); padding:10px 12px; border-radius:9px; text-align:left; cursor:pointer; font-size:13.5px; }
+    .nav:hover { background:rgba(255,255,255,.04); color:#fff; }
+    .nav.active { background:rgba(99,102,241,.22); border-color:rgba(99,102,241,.5); color:#fff; font-weight:600; }
+    main { flex:1; padding:24px; overflow-y:auto; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+    .card { background:var(--card); border:1px solid var(--bdr); border-radius:14px; padding:18px; margin-bottom:16px; }
+    .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px; }
+    .metric { font-size:26px; font-weight:700; color:var(--blu); margin-top:6px; }
+    .btn { background:var(--acc); color:#fff; border:none; padding:9px 14px; border-radius:9px; cursor:pointer; font-weight:600; font-size:13px; }
+    .btn-ok { background:var(--ok); }
+    .btn-err { background:var(--err); }
+    .btn-out { background:rgba(255,255,255,.03); border:1px solid var(--bdr); color:var(--txt); }
+    .inp { background:#080D18; border:1px solid var(--bdr); color:#fff; padding:9px 12px; border-radius:9px; font-size:13.5px; }
+    .page { display:none; } .page.active { display:block; }
+    .chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+    th, td { padding:10px 8px; text-align:left; border-bottom:1px solid var(--bdr); }
+    .chat-box { height:200px; overflow-y:auto; background:#080D18; border:1px solid var(--bdr); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
+    .bubble { padding:9px 12px; border-radius:10px; max-width:82%; font-size:13.5px; }
+    .bubble.u { background:var(--acc); align-self:flex-end; }
+    .bubble.b { background:#1E293B; align-self:flex-start; }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand" onclick="secretTap()">
+      <b>NEXUS CONTROL AI</b>
+      <span>Veb Boshqaruv Platforma</span>
+    </div>
+    <button class="nav active" data-p="dashboard">Boshqaruv & AI</button>
+    <button class="nav" data-p="screen">Jonli Ekran Kuzatuvi</button>
+    <button class="nav" data-p="files">Fayl Menejer</button>
+    <button class="nav" data-p="auto">Avtomatlashtirish</button>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <h2 id="page-title">Boshqaruv & AI</h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span style="font-size:12px;color:var(--mut);">Ismingiz:</span>
+        <input id="my-name" class="inp" style="width:165px;" value="Foydalanuvchi" onchange="onNameChange()" />
+        <a href="/phone?force_phone=1" class="btn btn-out" style="text-decoration:none;">Telefon Ko'rinishi</a>
+      </div>
+    </div>
+
+    <section id="page-dashboard" class="page active">
+      <div class="grid4">
+        <div class="card"><div style="color:var(--mut);font-size:12px;">CPU Yuklanish</div><div class="metric" id="m-cpu">0%</div></div>
+        <div class="card"><div style="color:var(--mut);font-size:12px;">RAM Xotira</div><div class="metric" id="m-ram">0%</div></div>
+        <div class="card"><div style="color:var(--mut);font-size:12px;">Disk Bandligi</div><div class="metric" id="m-disk">0%</div></div>
+        <div class="card"><div style="color:var(--mut);font-size:12px;">Batareya</div><div class="metric" id="m-bat">--%</div></div>
+      </div>
+
+      <div class="card">
+        <h3>AI Assistant & Ovozli Buyruqlar</h3>
+        <div class="chat-box" id="chat-box"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <input id="cmd-inp" class="inp" style="flex:1;min-width:230px;" placeholder="Buyruq yozing..." onkeydown="if(event.key==='Enter') sendCmd()" />
+          <button class="btn" onclick="sendCmd()">Yuborish</button>
+          <button class="btn btn-out" onclick="startVoice()">Mikrofon (UZ)</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Tezkor Tugmalar</h3>
+        <div class="chips">
+          <button class="btn btn-out" onclick="presetCmd('Ovozni ko\\'tar')">Ovoz +</button>
+          <button class="btn btn-out" onclick="presetCmd('Ovozni pasaytir')">Ovoz -</button>
+          <button class="btn btn-out" onclick="presetCmd('Ovozni o\\'chir')">Mute</button>
+          <button class="btn btn-out" onclick="presetCmd('Pauza')">Play / Pause</button>
+          <button class="btn btn-out" onclick="presetCmd('Keyingi qo\\'shiq')">Keyingi Trek</button>
+          <button class="btn" onclick="presetCmd('IP manzilimni ko\\'rsat')">IP & Tarmoq</button>
+          <button class="btn" onclick="presetCmd('Eng ko\\'p RAM yeyotgan dasturlar')">Top RAM</button>
+          <button class="btn btn-out" onclick="presetCmd('Skrinshot ol')">Skrinshot Saqlash</button>
+          <button class="btn btn-out" onclick="presetCmd('Oynalarni yig\\'')">Ish Stoli (Win+D)</button>
+          <button class="btn btn-out" onclick="presetCmd('Buferdagi matnni o\\'qi')">Buferni O'qish</button>
+          <button class="btn btn-ok" onclick="presetCmd('Ish rejimi')">Ish Rejimi</button>
+          <button class="btn btn-out" onclick="presetCmd('YouTube och')">YouTube</button>
+          <button class="btn btn-out" onclick="presetCmd('Telegram och')">Telegram</button>
+          <button class="btn btn-err" onclick="presetCmd('Ekranni qulfla')">Qulflash</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="page-screen" class="page">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <h3>Jonli Ekran Kuzatuvi</h3>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-ok" onclick="toggleStream(true)">Yoqish</button>
+            <button class="btn btn-err" onclick="toggleStream(false)">To'xtatish</button>
+          </div>
+        </div>
+        <img id="live-img" style="width:100%;max-height:460px;object-fit:contain;background:#05080F;border-radius:10px;border:1px solid var(--bdr);" />
+      </div>
+    </section>
+
+    <section id="page-files" class="page">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <h3>Fayl Menejer</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-out" onclick="goUpDir()">Yuqoriga (..)</button>
+            <input id="new-folder-name" class="inp" style="width:170px;" placeholder="Yangi papka..." />
+            <button class="btn" onclick="createNewFolder()">Yaratish</button>
+          </div>
+        </div>
+        <div id="cur-path" style="font-size:12px;color:var(--blu);margin-bottom:8px;"></div>
+        <table>
+          <thead><tr><th>Nomi</th><th>Turi</th><th>Hajmi</th><th>Amallar</th></tr></thead>
+          <tbody id="files-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="page-auto" class="page">
+      <div class="card">
+        <h3>Avtomatlashtirish Qoidalari</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">
+          <input id="rule-name" class="inp" placeholder="Qoida nomi" />
+          <input id="rule-time" type="time" class="inp" value="08:30" />
+          <input id="rule-cmd" class="inp" style="flex:1;min-width:200px;" placeholder="Buyruq" />
+          <button class="btn btn-ok" onclick="addAutoRule()">Qo'shish</button>
+        </div>
+        <table>
+          <thead><tr><th>Nomi</th><th>Vaqt</th><th>Buyruq</th><th>Holat</th><th>Amal</th></tr></thead>
+          <tbody id="auto-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const sid = "web-" + Math.random().toString(36).slice(2, 8);
+    let ws;
+    let currentDir = "";
+    let taps = 0;
+
+    function secretTap() {
+      taps++;
+      if (taps >= 5) { taps = 0; location.href = "/admin"; }
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") location.href = "/admin";
+    });
+
+    function myName() { return document.getElementById("my-name").value.trim() || "Foydalanuvchi"; }
+
+    function applyStats(d) {
+      document.getElementById("m-cpu").innerText = d.cpu + "%";
+      document.getElementById("m-ram").innerText = d.ram + "%";
+      document.getElementById("m-disk").innerText = d.disk + "%";
+      document.getElementById("m-bat").innerText = d.bat + "%";
+    }
+
+    async function pollStatsFallback() {
+      try {
+        const r = await fetch("/api/stats");
+        if (r.ok) applyStats(await r.json());
+      } catch (e) {}
+    }
+
+    function track(eventType, detail, pageName = null) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "activity", user_name: myName(), device_mode: "desktop_web", page: pageName, event_type: eventType, detail }));
+      }
+    }
+
+    function onNameChange() { track("ISM_OZGARDI", "Ism: " + myName()); }
+
+    function initWS() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/client/${sid}?name=${encodeURIComponent(myName())}&mode=desktop_web`);
+      ws.onmessage = (ev) => {
+        const d = JSON.parse(ev.data);
+        if (d.type === "stats") applyStats(d);
+        if (d.type === "screen_frame") document.getElementById("live-img").src = "data:image/jpeg;base64," + d.image;
+      };
+      ws.onclose = () => setTimeout(initWS, 2500);
+    }
+
+    document.querySelectorAll(".nav").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".nav").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        const p = btn.dataset.p;
+        document.getElementById("page-title").innerText = btn.innerText;
+        document.getElementById("page-" + p).classList.add("active");
+        track("SAHIFA_OCHDI", btn.innerText, btn.innerText);
+        if (p === "files") loadFiles(currentDir);
+        if (p === "auto") loadAutoRules();
+      });
+    });
+
+    function addChat(who, text) {
+      const box = document.getElementById("chat-box");
+      const div = document.createElement("div");
+      div.className = "bubble " + who;
+      div.innerText = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function presetCmd(cmd) {
+      document.getElementById("cmd-inp").value = cmd;
+      await sendCmd();
+    }
+
+    async function sendCmd() {
+      const inp = document.getElementById("cmd-inp");
+      const cmd = inp.value.trim();
+      if (!cmd) return;
+      addChat("u", cmd);
+      inp.value = "";
+      const r = await fetch("/api/command", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ session_id: sid, user_name: myName(), device_mode: "desktop_web", command: cmd })
+      });
+      const d = await r.json();
+      addChat("b", d.reply);
+    }
+
+    function startVoice() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) return alert("Brauzer mikrofonni qo'llab-quvvatlamaydi.");
+      const rec = new SR();
+      rec.lang = "uz-UZ";
+      rec.onresult = (e) => presetCmd(e.results[0][0].transcript);
+      rec.start();
+    }
+
+    function toggleStream(on) {
+      track("JONLI_EKRAN", on ? "Yoqildi" : "O'chirildi");
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "stream_toggle", on }));
+    }
+
+    async function loadFiles(path = "") {
+      const r = await fetch(`/api/files/list?path=${encodeURIComponent(path)}&sid=${encodeURIComponent(sid)}&user_name=${encodeURIComponent(myName())}`);
+      const d = await r.json();
+      currentDir = d.current_path;
+      document.getElementById("cur-path").innerText = "Manzil: " + currentDir;
+      document.getElementById("files-tbody").innerHTML = d.items.map(it => `
+        <tr>
+          <td><b>${it.name}</b></td>
+          <td>${it.is_dir ? "Papka" : "Fayl"}</td>
+          <td>${it.is_dir ? "-" : it.size_kb + " KB"}</td>
+          <td style="display:flex;gap:6px;">
+            ${it.is_dir
+              ? `<button class="btn btn-out" onclick="loadFiles('${it.full_path.replace(/\\\\/g, '\\\\\\\\')}')">Ochish</button>`
+              : `<a class="btn btn-out" style="text-decoration:none;" href="/api/files/download?path=${encodeURIComponent(it.full_path)}&sid=${encodeURIComponent(sid)}&user_name=${encodeURIComponent(myName())}">Yuklab olish</a>`
+            }
+            <button class="btn btn-err" onclick="deleteItem('${it.full_path.replace(/\\\\/g, '\\\\\\\\')}', '${it.name}')">O'chirish</button>
+          </td>
+        </tr>
+      `).join("") || "<tr><td colspan='4'>Bo'sh</td></tr>";
+    }
+
+    function goUpDir() {
+      if (!currentDir) return;
+      const parts = currentDir.replace(/\\\\+$/, "").split("\\\\");
+      if (parts.length > 1) { parts.pop(); loadFiles(parts.join("\\\\") + "\\\\"); }
+    }
+
+    async function createNewFolder() {
+      const name = document.getElementById("new-folder-name").value.trim();
+      if (!name) return;
+      await fetch("/api/files/mkdir", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ session_id: sid, user_name: myName(), device_mode: "desktop_web", parent_path: currentDir, folder_name: name })
+      });
+      document.getElementById("new-folder-name").value = "";
+      loadFiles(currentDir);
+    }
+
+    async function deleteItem(targetPath, label) {
+      if (!confirm(`'${label}' o'chirilsinmi?`)) return;
+      await fetch("/api/files/delete", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ session_id: sid, user_name: myName(), device_mode: "desktop_web", target_path: targetPath })
+      });
+      loadFiles(currentDir);
+    }
+
+    async function loadAutoRules() {
+      const r = await fetch("/api/automations");
+      const list = await r.json();
+      document.getElementById("auto-tbody").innerHTML = list.map(x => `
+        <tr><td><b>${x.name}</b></td><td>${x.run_time}</td><td>${x.command_text}</td><td>${x.is_active ? "FAOL" : "O'CHIQ"}</td><td><button class="btn btn-err" onclick="delAuto(${x.id})">O'chirish</button></td></tr>
+      `).join("") || "<tr><td colspan='5'>Qoidalar yo'q</td></tr>";
+    }
+
+    async function addAutoRule() {
+      await fetch("/api/automations", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ session_id: sid, user_name: myName(), name: document.getElementById("rule-name").value || "Qoida", run_time: document.getElementById("rule-time").value, command_text: document.getElementById("rule-cmd").value })
+      });
+      loadAutoRules();
+    }
+
+    async function delAuto(id) {
+      await fetch(`/api/automations/${id}`, { method: "DELETE" });
+      loadAutoRules();
+    }
+
+    initWS();
+    pollStatsFallback();
+    setInterval(pollStatsFallback, 2500);
+  </script>
+</body>
+</html>
+"""
+
+
+# Yashirin Admin sahifasi (/admin) — parol: asadullo
+ADMIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEXUS ADMIN</title>
+  <style>
+    :root { --bg:#070A10; --card:#131C31; --bdr:rgba(255,255,255,.09); --acc:#6366F1; --blu:#38BDF8; --ok:#10B981; --err:#EF4444; --txt:#F8FAFC; --mut:#94A3B8; }
+    * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,-apple-system,sans-serif; }
+    body { background:var(--bg); color:var(--txt); padding:24px; }
+    .card { background:var(--card); border:1px solid var(--bdr); border-radius:14px; padding:18px; margin-bottom:16px; }
+    .inp { background:#080D18; border:1px solid var(--bdr); color:#fff; padding:10px 12px; border-radius:9px; }
+    .btn { background:var(--acc); color:#fff; border:none; padding:9px 14px; border-radius:9px; cursor:pointer; font-weight:600; }
+    .btn-err { background:var(--err); }
+    .btn-out { background:none; border:1px solid var(--bdr); color:var(--txt); }
+    table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+    th, td { padding:10px 8px; text-align:left; border-bottom:1px solid var(--bdr); }
+  </style>
+</head>
+<body>
+  <div id="lock-box" class="card" style="max-width:400px;margin:60px auto;">
+    <h2>Admin Kirish</h2>
+    <p style="color:var(--mut);font-size:13px;margin:8px 0;">Davom etish uchun parolni kiriting.</p>
+    <div style="display:flex;gap:8px;">
+      <input id="pwd" type="password" class="inp" style="flex:1;" placeholder="Parol..." onkeydown="if(event.key==='Enter') unlock()" />
+      <button class="btn" onclick="unlock()">Kirish</button>
+    </div>
+    <div id="err" style="color:var(--err);font-size:13px;margin-top:8px;"></div>
+  </div>
+
+  <div id="panel" style="display:none;max-width:1200px;margin:0 auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+      <h2>Admin Nazorat Paneli</h2>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-out" onclick="loadAll()">Yangilash</button>
+        <a href="/" class="btn btn-out" style="text-decoration:none;">Asosiy Sayt</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Hozir Foydalanayotganlar</h3>
+      <table>
+        <thead><tr><th>Foydalanuvchi</th><th>Rejim</th><th>IP</th><th>Kirdi</th><th>Sahifa</th><th>Hozir Nima Qilyapti</th><th>Amal</th></tr></thead>
+        <tbody id="t-on"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3>Foydalanib Bo'lganlar</h3>
+      <table>
+        <thead><tr><th>Foydalanuvchi</th><th>Rejim</th><th>Kirdi</th><th>Chiqdi</th><th>Sabab</th></tr></thead>
+        <tbody id="t-off"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3>Jonli Harakatlar Tarixi</h3>
+      <table>
+        <thead><tr><th>Vaqt</th><th>Kim</th><th>Rejim</th><th>Harakat</th><th>Tafsilot</th></tr></thead>
+        <tbody id="t-ev"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let token = "";
+    async function unlock() {
+      const r = await fetch("/api/admin/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ password: document.getElementById("pwd").value })
+      });
+      if (!r.ok) { document.getElementById("err").innerText = "Parol noto'g'ri!"; return; }
+      const d = await r.json();
+      token = d.token;
+      document.getElementById("lock-box").style.display = "none";
+      document.getElementById("panel").style.display = "block";
+      loadAll();
+      setInterval(loadAll, 2500);
+    }
+
+    async function loadAll() {
+      if (!token) return;
+      const r = await fetch("/api/admin/overview", { headers: { "X-Admin-Token": token } });
+      if (!r.ok) return;
+      const d = await r.json();
+      document.getElementById("t-on").innerHTML = d.online.map(u => `
+        <tr><td><b>${u.user_name}</b></td><td>${u.device_mode}</td><td>${u.ip_address || "-"}</td><td>${new Date(u.started_at).toLocaleTimeString()}</td><td>${u.current_page}</td><td style="color:var(--blu);">${u.last_activity}</td><td><button class="btn btn-err" onclick="kick('${u.session_id}')">Chiqarish</button></td></tr>
+      `).join("") || "<tr><td colspan='7'>Hozir onlayn foydalanuvchi yo'q</td></tr>";
+
+      document.getElementById("t-off").innerHTML = d.left.map(u => `
+        <tr><td>${u.user_name}</td><td>${u.device_mode}</td><td>${u.started_at ? new Date(u.started_at).toLocaleTimeString() : "-"}</td><td>${u.ended_at ? new Date(u.ended_at).toLocaleTimeString() : "-"}</td><td>${u.exit_reason}</td></tr>
+      `).join("") || "<tr><td colspan='5'>Chiqib ketganlar yo'q</td></tr>";
+
+      document.getElementById("t-ev").innerHTML = d.events.map(e => `
+        <tr><td>${new Date(e.timestamp).toLocaleTimeString()}</td><td><b>${e.user_name}</b></td><td>${e.device_mode}</td><td>${e.event_type}</td><td>${e.detail}</td></tr>
+      `).join("");
+    }
+
+    async function kick(sid) {
+      await fetch("/api/admin/kick/" + encodeURIComponent(sid), { method: "POST", headers: { "X-Admin-Token": token } });
+      loadAll();
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+PHONE_ONLY_HTML = """<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>NEXUS MOBIL</title>
+  <style>
+    :root { --bg:#070A10; --card:#131C31; --bdr:rgba(255,255,255,.1); --acc:#6366F1; --blu:#38BDF8; --ok:#10B981; --err:#EF4444; --txt:#F8FAFC; --mut:#94A3B8; }
+    * { box-sizing:border-box; margin:0; padding:0; font-family:system-ui,sans-serif; }
+    body { background:var(--bg); color:var(--txt); padding:16px; max-width:480px; margin:0 auto; }
+    .card { background:var(--card); border:1px solid var(--bdr); border-radius:14px; padding:14px; margin-bottom:12px; }
+    .inp { width:100%; background:#080D18; border:1px solid var(--bdr); color:#fff; padding:11px; border-radius:10px; margin-bottom:10px; font-size:15px; }
+    .btn { width:100%; background:var(--acc); color:#fff; border:none; padding:12px; border-radius:10px; font-weight:700; font-size:14px; cursor:pointer; margin-bottom:8px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .btn-s { background:#1E293B; border:1px solid var(--bdr); padding:11px; border-radius:10px; color:#fff; font-weight:600; cursor:pointer; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <b>NEXUS MOBIL</b> <span style="font-size:11px;color:var(--ok);">— Telefon Rejimi</span>
+    <input id="p-name" class="inp" style="margin-top:10px;" value="Telefon_Foydalanuvchi" />
+    <div style="display:flex;justify-content:space-around;text-align:center;">
+      <div><small style="color:var(--mut);">CPU</small><div id="m-cpu" style="font-weight:700;color:var(--blu);">0%</div></div>
+      <div><small style="color:var(--mut);">RAM</small><div id="m-ram" style="font-weight:700;color:var(--blu);">0%</div></div>
+      <div><small style="color:var(--mut);">BAT</small><div id="m-bat" style="font-weight:700;color:var(--ok);">--%</div></div>
+    </div>
+  </div>
+  <div class="card">
+    <input id="p-cmd" class="inp" placeholder="Buyruq kiriting..." />
+    <button class="btn" onclick="sendMob()">Yuborish</button>
+    <div class="grid2">
+      <button class="btn-s" onclick="mobPreset('Ovozni ko\\'tar')">Ovoz +</button>
+      <button class="btn-s" onclick="mobPreset('Ovozni pasaytir')">Ovoz -</button>
+      <button class="btn-s" onclick="mobPreset('Skrinshot ol')">Skrinshot</button>
+      <button class="btn-s" onclick="mobPreset('IP manzilimni ko\\'rsat')">IP Holati</button>
+    </div>
+    <div id="p-res" style="margin-top:10px;font-size:13px;color:var(--blu);"></div>
+  </div>
+  <script>
+    const sid = "mob-" + Math.random().toString(36).slice(2, 8);
+    let ws;
+    function pName() { return document.getElementById("p-name").value.trim() || "Telefon_Foydalanuvchi"; }
+    function connectMob() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/ws/client/${sid}?name=${encodeURIComponent(pName())}&mode=phone_only`);
+      ws.onmessage = (ev) => {
+        const d = JSON.parse(ev.data);
+        if (d.type === "stats") {
+          document.getElementById("m-cpu").innerText = d.cpu + "%";
+          document.getElementById("m-ram").innerText = d.ram + "%";
+          document.getElementById("m-bat").innerText = d.bat + "%";
+        }
+      };
+      ws.onclose = () => setTimeout(connectMob, 2500);
+    }
+    async function pollMob() {
+      try {
+        const r = await fetch("/api/stats");
+        if (r.ok) {
+          const d = await r.json();
+          document.getElementById("m-cpu").innerText = d.cpu + "%";
+          document.getElementById("m-ram").innerText = d.ram + "%";
+          document.getElementById("m-bat").innerText = d.bat + "%";
+        }
+      } catch (e) {}
+    }
+    async function mobPreset(c) { document.getElementById("p-cmd").value = c; await sendMob(); }
+    async function sendMob() {
+      const inp = document.getElementById("p-cmd");
+      if (!inp.value.trim()) return;
+      const r = await fetch("/api/command", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ session_id: sid, user_name: pName(), device_mode: "phone_only", command: inp.value })
+      });
+      const d = await r.json();
+      document.getElementById("p-res").innerText = d.reply;
+      inp.value = "";
+    }
+    connectMob();
+    pollMob();
+    setInterval(pollMob, 2500);
+  </script>
+</body>
+</html>
+"""
+
+
+DESKTOP_BLOCK_HTML = """<!DOCTYPE html>
+<html lang="uz"><body style="background:#070A10;color:#fff;font-family:sans-serif;display:grid;place-items:center;min-height:100vh;text-align:center;">
+<div style="background:#131C31;padding:24px;border-radius:14px;border:1px solid rgba(255,255,255,.1);max-width:420px;">
+<h2>Faqat telefonlar uchun ko'rinish</h2>
+<p style="color:#94A3B8;margin:10px 0;font-size:14px;">Mobil qurilmadan kiring yoki manzilga <code>?force_phone=1</code> qo'shing.</p>
+<a href="/" style="color:#38BDF8;font-weight:600;text-decoration:none;">Asosiy saytga qaytish</a>
+</div></body></html>"""
+
+
+def is_mobile(request: Request) -> bool:
+    if request.query_params.get("force_phone") == "1":
+        return True
+    ua = request.headers.get("user-agent", "").lower()
+    return any(x in ua for x in ["android", "iphone", "ipad", "mobile"])
+
+
+@app.get("/", response_class=HTMLResponse)
+async def root_page(request: Request):
+    return PHONE_ONLY_HTML if is_mobile(request) else USER_HTML
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_page():
+    return ADMIN_PAGE_HTML
+
+
+@app.get("/phone", response_class=HTMLResponse)
+async def phone_page(request: Request):
+    if not is_mobile(request):
+        return HTMLResponse(content=DESKTOP_BLOCK_HTML, status_code=403)
+    return PHONE_ONLY_HTML
+
+
+@app.get("/api/stats")
+async def api_stats():
+    return get_system_stats()
+
+
+@app.post("/api/admin/login")
+async def admin_login(body: AdminLoginBody):
+    if body.password != ADMIN_PASSWORD:
+        raise HTTPException(status_code=401, detail="Parol noto'g'ri")
+    tok = secrets.token_hex(24)
+    ACTIVE_ADMIN_TOKENS.add(tok)
+    return {"token": tok}
+
+
+@app.get("/api/admin/overview")
+async def admin_overview(x_admin_token: str = Header(default="")):
+    verify_admin(x_admin_token)
+    db = SessionLocal()
+    try:
+        left = db.query(UserSession).filter(UserSession.status == "LEFT").order_by(UserSession.id.desc()).limit(50).all()
+        events = db.query(LiveEvent).order_by(LiveEvent.id.desc()).limit(80).all()
+        return {
+            "online": list(hub.online_users.values()),
+            "left": [{"user_name": u.user_name, "device_mode": u.device_mode, "started_at": u.started_at.isoformat() if u.started_at else None, "ended_at": u.ended_at.isoformat() if u.ended_at else None, "exit_reason": u.exit_reason} for u in left],
+            "events": [{"timestamp": e.timestamp.isoformat() if e.timestamp else None, "user_name": e.user_name, "device_mode": e.device_mode, "event_type": e.event_type, "detail": e.detail} for e in events],
+        }
+    finally:
+        db.close()
+
+
+@app.post("/api/admin/kick/{target_sid}")
+async def admin_kick(target_sid: str, x_admin_token: str = Header(default="")):
+    verify_admin(x_admin_token)
+    ws = hub.ws_map.get(target_sid)
+    if ws:
+        try:
+            await ws.close(code=4003)
+        except Exception:
+            pass
+    hub.remove(target_sid)
+    mark_session_left(target_sid, reason="admin_chiqardi")
+    await hub.notify_admins({"type": "admin_sync"})
+    return {"ok": True}
+
+
+@app.post("/api/command")
+async def api_command(body: CommandBody):
+    parsed = parse_command(body.command)
+    reply = parsed["reply"]
+    if parsed["intent"] != "chat":
+        res = run_pc_action(parsed["intent"], parsed["params"])
+        reply = f"{parsed['reply']} -> {res['msg']}"
+    hub.update_user(body.session_id, activity=f"Buyruq: {body.command}", name=body.user_name)
+    record_event(body.session_id, body.user_name, body.device_mode, "BUYRUQ", f"{body.command} ({reply})")
+    await hub.notify_admins({"type": "admin_sync"})
+    return {"reply": reply}
+
+
+@app.get("/api/files/list")
+async def list_files(path: str = Query(default=""), sid: str = Query(default=""), user_name: str = Query(default="Foydalanuvchi")):
+    target = Path(path) if path else Path.home()
+    if not target.exists() or not target.is_dir():
+        target = Path.home()
+    items = []
+    for p in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:80]:
+        try:
+            items.append({"name": p.name, "full_path": str(p.resolve()), "is_dir": p.is_dir(), "size_kb": round(p.stat().st_size / 1024, 1) if p.is_file() else 0})
+        except Exception:
+            pass
+    if sid:
+        hub.update_user(sid, activity=f"Papka: {target}", name=user_name)
+        record_event(sid, user_name, "desktop_web", "FAYL_KORISH", str(target))
+    return {"current_path": str(target.resolve()), "items": items}
+
+
+@app.get("/api/files/download")
+async def download_file(path: str = Query(...), sid: str = Query(default=""), user_name: str = Query(default="Foydalanuvchi")):
+    fp = Path(path)
+    if not fp.exists() or not fp.is_file():
+        raise HTTPException(status_code=404, detail="Fayl topilmadi")
+    if sid:
+        record_event(sid, user_name, "desktop_web", "FAYL_YUKLADI", str(fp))
+    return FileResponse(path=str(fp), filename=fp.name)
+
+
+@app.post("/api/files/mkdir")
+async def make_dir(body: FolderBody):
+    safe = "".join(c for c in body.folder_name if c.isalnum() or c in ("_", "-", " "))
+    base = Path(body.parent_path) if body.parent_path else Path.home()
+    new_dir = base / safe.strip()
+    new_dir.mkdir(parents=True, exist_ok=True)
+    record_event(body.session_id, body.user_name, body.device_mode, "PAPKA_YARATDI", str(new_dir))
+    return {"ok": True}
+
+
+@app.post("/api/files/delete")
+async def delete_path(body: DeleteBody):
+    tp = Path(body.target_path)
+    if not tp.exists():
+        raise HTTPException(status_code=404, detail="Topilmadi")
+    if tp.is_dir():
+        shutil.rmtree(tp)
+    else:
+        tp.unlink()
+    record_event(body.session_id, body.user_name, body.device_mode, "FAYL_OCHIRDI", str(tp))
+    return {"ok": True}
+
+
+@app.get("/api/automations")
+async def get_autos():
+    db = SessionLocal()
+    try:
+        return db.query(AutomationRule).order_by(AutomationRule.id.desc()).all()
+    finally:
+        db.close()
+
+
+@app.post("/api/automations")
+async def create_auto(body: AutoRuleBody):
+    db = SessionLocal()
+    try:
+        db.add(AutomationRule(name=body.name, run_time=body.run_time, command_text=body.command_text, is_active=True))
+        db.commit()
+        record_event(body.session_id, body.user_name, "desktop_web", "AVTO_QOSHDI", f"{body.run_time} -> {body.command_text}")
+        return {"ok": True}
+    finally:
+        db.close()
+
+
+@app.delete("/api/automations/{rule_id}")
+async def delete_auto(rule_id: int):
+    db = SessionLocal()
+    try:
+        r = db.query(AutomationRule).filter(AutomationRule.id == rule_id).first()
+        if r:
+            db.delete(r)
+            db.commit()
+        return {"ok": True}
+    finally:
+        db.close()
+
+
+@app.websocket("/ws/{role}/{sid}")
+async def ws_endpoint(ws: WebSocket, role: str, sid: str, name: str = "", mode: str = "desktop_web"):
+    ip = ws.client.host if ws.client else ""
+    display = name or platform.node() or sid
+    await hub.connect(sid, role, display, mode, ip, ws)
+
+    if role == "client":
+        db = SessionLocal()
+        try:
+            db.add(UserSession(session_id=sid, user_name=display, device_mode=mode, ip_address=ip, status="ONLINE"))
+            db.commit()
+        finally:
+            db.close()
+        record_event(sid, display, mode, "KIRDI", "Saytga ulandi")
+        await hub.notify_admins({"type": "admin_sync"})
+
+    async def telemetry_loop():
+        while True:
+            stats = get_system_stats()
+            await hub.broadcast_clients({"type": "stats", **stats})
+            if hub.screen_streaming:
+                try:
+                    await hub.broadcast_clients({"type": "screen_frame", "image": capture_screen_b64()})
+                except Exception:
+                    pass
+            await asyncio.sleep(2.0)
+
+    t_task = asyncio.create_task(telemetry_loop()) if role == "client" else None
+
+    try:
+        while True:
+            msg = await ws.receive_json()
+            mtype = msg.get("type")
+            if mtype == "activity":
+                u_name = msg.get("user_name", display)
+                d_mode = msg.get("device_mode", mode)
+                ev_type = msg.get("event_type", "HARAKAT")
+                detail = msg.get("detail", "")
+                hub.update_user(sid, page=msg.get("page"), activity=detail, name=u_name)
+                record_event(sid, u_name, d_mode, ev_type, detail)
+                await hub.notify_admins({"type": "admin_sync"})
+            elif mtype == "stream_toggle":
+                hub.screen_streaming = bool(msg.get("on", False))
+    except WebSocketDisconnect:
+        if t_task:
+            t_task.cancel()
+        hub.remove(sid)
+        if role == "client":
+            mark_session_left(sid, reason="saytdan_chiqdi")
+            record_event(sid, display, mode, "CHIQDI", "Sessiya yakunlandi")
+            await hub.notify_admins({"type": "admin_sync"})
+
+
+def scheduler_worker():
+    while True:
+        now_hm = datetime.now().strftime("%H:%M")
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        db = SessionLocal()
+        try:
+            rules = db.query(AutomationRule).filter(AutomationRule.is_active == True, AutomationRule.run_time == now_hm).all()
+            for r in rules:
+                if r.last_run_date != today_str:
+                    parsed = parse_command(r.command_text)
+                    if parsed["intent"] != "chat":
+                        run_pc_action(parsed["intent"], parsed["params"])
+                    r.last_run_date = today_str
+                    db.commit()
+                    record_event("scheduler", f"Avto ({r.name})", "system", "AVTO_BAJARILDI", r.command_text)
+        except Exception:
+            pass
+        finally:
+            db.close()
+        time.sleep(15)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=scheduler_worker, daemon=True).start()
+    threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8000")).start()
+    uvicorn.run(app, host="0.0.0.0", port=8000)
